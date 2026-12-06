@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Firefox PiP Tray · playback fixture</title>
+<style>
+  :root { color-scheme: dark; font: 16px system-ui; background: #10161a; color: #eef4f3; }
+  body { margin: 28px auto; width: min(940px, calc(100% - 48px)); }
+  h1 { font-size: 24px; margin: 0 0 18px; }
+  .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+  figure { margin: 0; }
+  video { background: #182327; display: block; width: 100%; aspect-ratio: 16/9; }
+  figcaption { margin-top: 5px; font-size: 13px; }
+</style>
+<h1>Firefox PiP Tray playback fixture</h1>
+<div class="grid">
+  <figure><video muted loop playsinline controls autoplay></video><figcaption>1 · Teal · 16:9</figcaption></figure>
+  <figure><video muted loop playsinline controls autoplay></video><figcaption>2 · Red · 16:9</figcaption></figure>
+  <figure><video muted loop playsinline controls autoplay></video><figcaption>3 · Violet · 16:9</figcaption></figure>
+  <figure><video muted loop playsinline controls autoplay></video><figcaption>4 · Gold · 16:9</figcaption></figure>
+  <figure><video muted loop playsinline controls autoplay></video><figcaption>5 · Blue · 16:9</figcaption></figure>
+  <figure><video muted loop playsinline controls autoplay></video><figcaption>6 · Green · 9:16</figcaption></figure>
+</div>
+
+<script>
+  const colors = ["#148e98", "#e65b3f", "#8166eb", "#e6af27", "#3b8dec", "#34a959"];
+  [...document.querySelectorAll("video")].forEach((video, index) => {
+    const selected = Number(location.hash.slice(1));
+    if (selected >= 1 && selected <= 6 && selected !== index + 1) {
+      video.closest("figure").remove();
+      return;
+    }
+    const canvas = document.createElement("canvas");
+    [canvas.width, canvas.height] = index === 5 ? [216, 384] : [384, 216];
+    const g = canvas.getContext("2d");
+    const { width, height } = canvas;
+    const start = performance.now();
+    function draw(now) {
+      const phase = ((now - start) / 4000) * Math.PI * 2;
+      g.fillStyle = "#10171d";
+      g.fillRect(0, 0, width, height);
+      g.fillStyle = colors[index];
+      for (let ring = 0; ring < 3; ring++) {
+        const angle = ring * 0.7 + phase;
+        g.globalAlpha = ring === 0 ? 0.92 : 0.28;
+        g.globalCompositeOperation = ring === 0 ? "source-over" : "screen";
+        g.beginPath();
+        g.arc(width * (0.50 + Math.cos(angle) * 0.12), height * (0.50 + Math.sin(angle) * 0.16),
+              Math.min(width, height) * (0.26 + 0.05 * ring), 0, Math.PI * 2);
+        g.fill();
+      }
+      g.globalCompositeOperation = "source-over";
+      g.globalAlpha = 1;
+      g.fillStyle = "#fff";
+      g.font = "600 24px monospace";
+      g.fillText(String(index + 1).padStart(2, "0"), 14, height - 12);
+    }
+
+    draw(start);
+    const stream = canvas.captureStream(24);
+    const recorder = new MediaRecorder(stream, { mimeType: "video/webm;codecs=vp8" });
+    recorder.ondataavailable = ({ data }) => {
+      if (data.size) video.src = URL.createObjectURL(data);
+    };
+    recorder.start();
+    const timer = setInterval(() => draw(performance.now()), 1000 / 24);
+    setTimeout(() => {
+      recorder.stop();
+      clearInterval(timer);
+    }, 4100);
+    recorder.onstop = () => stream.getTracks().forEach(track => track.stop());
+  });
+</script>
