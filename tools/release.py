@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 
 REPO = "vladvisinescu/fox-pip-tray"
 TAP = "vladvisinescu/homebrew-tap"
@@ -140,7 +141,13 @@ def publish(version, commit, dmg, checksum, cask, notes, tmp):
     if not release:
         print(run("gh", "release", "create", tag, "-R", REPO, "--draft", "--target", commit,
                   "--title", f"Fox PiP Tray {version}", "--notes-file", notes))
-        release = release_info()
+        # A newly created draft can take a few seconds to appear in the list.
+        # Retry only the read so we never create a second draft.
+        for delay in (0, 1, 2, 4, 8):
+            time.sleep(delay)
+            release = release_info()
+            if release:
+                break
     require(release and (ref or release["target_commitish"] == commit),
             "Cannot verify the release target")
     require(not release["prerelease"], "Refusing to publish a prerelease as stable")
