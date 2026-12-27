@@ -60,6 +60,7 @@ final class FirstClickButton: NSButton {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
+@MainActor
 final class TrayController: NSObject, NSApplicationDelegate {
     private struct HiddenPreview {
         let element: AXUIElement
@@ -86,6 +87,8 @@ final class TrayController: NSObject, NSApplicationDelegate {
     private let muteButton = FirstClickButton(title: "Mute All", target: nil, action: nil)
     private let pauseButton = FirstClickButton(title: "Pause All", target: nil, action: nil)
     private let minimizeButton = FirstClickButton(title: "Minimize", target: nil, action: nil)
+    private let partyButton = FirstClickButton(title: "Party Mode", target: nil, action: nil)
+    private var partyMode: PartyMode?
     private let settingsButton = FirstClickButton()
     private var settingsWindow: NSWindow?
     private var statusItem: NSStatusItem!
@@ -122,21 +125,26 @@ final class TrayController: NSObject, NSApplicationDelegate {
             ) { [weak self] notification in
                 guard let running = notification.userInfo?[NSWorkspace.applicationUserInfoKey]
                         as? NSRunningApplication else { return }
-                self?.log.write("frontmost=\(running.bundleIdentifier ?? "-")")
+                MainActor.assumeIsolated { self?.log.write("frontmost=\(running.bundleIdentifier ?? "-")") }
             }
         }
         if !AXIsProcessTrusted() { requestAccess() }
         firefox.scan()
-        let timer = Timer(timeInterval: 0.30, repeats: true) { [weak self] _ in self?.firefox.scan() }
+        let timer = Timer(timeInterval: 0.30, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.firefox.scan() }
+        }
         RunLoop.main.add(timer, forMode: .default)
         self.timer = timer
         Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            guard let self, self.panel.isVisible, self.gesture == nil else { return }
-            self.refreshPlaybackButtons()
+            MainActor.assumeIsolated {
+                guard let self, self.panel.isVisible, self.gesture == nil else { return }
+                self.refreshPlaybackButtons()
+            }
         }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        partyMode?.finish()
         restoreMinimizedPlayers()
     }
 
@@ -164,11 +172,14 @@ final class TrayController: NSObject, NSApplicationDelegate {
             (muteButton, #selector(toggleMute), "Unmute All"),
             (pauseButton, #selector(togglePause), "Play All"),
             (minimizeButton, #selector(toggleMinimize), "Show Videos"),
+            (partyButton, #selector(togglePartyMode), "Exit Party"),
             (settingsButton, #selector(showSettings), nil)
         ]
         settingsButton.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "Settings")
         settingsButton.setAccessibilityLabel("Settings")
         settingsButton.toolTip = "Settings"
+        partyButton.toolTip = "Fill this display with the live Picture-in-Picture videos"
+        partyButton.isEnabled = false
         minimizeButton.toolTip = "Hide the video previews and keep the toolbar"
         let buttons = NSStackView()
         buttons.orientation = .horizontal
@@ -253,6 +264,7 @@ final class TrayController: NSObject, NSApplicationDelegate {
 
     @objc private func screensChanged() {
         dragScreen = nil
+        partyMode?.screensChanged()
         log.write("displays \(screenDescription())")
         if videosMinimized { minimizePlayers() }
         relayout()
@@ -416,6 +428,8 @@ final class TrayController: NSObject, NSApplicationDelegate {
     private func playersChanged() {
         let current = Set(firefox.players.map(\.number))
         hiddenByTray = hiddenByTray.filter { current.contains($0.key) }
+        partyButton.isEnabled = !current.isEmpty
+        partyMode?.updateSources(partySources)
         if videosMinimized { minimizePlayers() }
         refreshPlaybackButtons()
         relayout()
@@ -448,6 +462,62 @@ final class TrayController: NSObject, NSApplicationDelegate {
             guard let self else { return }
             self.refreshPlaybackButtons()
             self.log.write("playback titles mute=\(self.muteButton.title) pause=\(self.pauseButton.title)")
+        }
+    }
+
+    private var partySources: [CGWindowID] {
+        firefox.players.map { CGWindowID($0.number) }
+    }
+
+    @objc private func togglePartyMode() {
+        if let partyMode {
+            partyMode.finish()
+            return
+        }
+        let sources = partySources
+        guard !sources.isEmpty, let screen = panel.screen ?? NSScreen.main else { return }
+        guard PartyMode.requestAccess() else {
+            showPartyFailure(.permission)
+            return
+        }
+        if videosMinimized { toggleMinimize() }
+        let party = PartyMode(screen: screen) { [weak self] failure in
+            self?.partyModeDidFinish(failure)
+        }
+        partyMode = party
+        partyButton.title = "Exit Party"
+        party.updateSources(sources)
+    }
+
+    private func partyModeDidFinish(_ failure: PartyMode.Failure?) {
+        partyMode = nil
+        partyButton.title = "Party Mode"
+        if videosMinimized {
+            toggleMinimize()
+        } else {
+            relayout()
+        }
+        if let failure { showPartyFailure(failure) }
+    }
+
+    private func showPartyFailure(_ failure: PartyMode.Failure) {
+        let alert = NSAlert()
+        switch failure {
+        case .permission:
+            alert.messageText = "Allow screen recording for Party Mode"
+            alert.informativeText = "Enable Firefox PiP Tray under Screen & System Audio Recording in Privacy & Security, then reopen the tray and click Party Mode."
+            alert.addButton(withTitle: "Open System Settings")
+            alert.addButton(withTitle: "Cancel")
+        case .noVideo:
+            alert.messageText = "Party Mode couldn't capture a video"
+            alert.informativeText = "Show the PiP previews, make sure a video is visible in Firefox, and try again."
+            alert.addButton(withTitle: "OK")
+        }
+        NSApp.activate()
+        let response = alert.runModal()
+        if failure == .permission, response == .alertFirstButtonReturn,
+           let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
         }
     }
 
@@ -529,7 +599,9 @@ final class TrayController: NSObject, NSApplicationDelegate {
     }
 }
 
-let app = NSApplication.shared
-let controller = TrayController()
-app.delegate = controller
-app.run()
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    let controller = TrayController()
+    app.delegate = controller
+    app.run()
+}

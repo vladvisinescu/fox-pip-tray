@@ -15,6 +15,7 @@ On first launch, enable **Firefox PiP Tray** in **System Settings → Privacy & 
 - **Compact** reduces the group around the bottom-right corner. **Restore** returns to the previous size.
 - **Mute All** and **Pause All** use Firefox’s own PiP controls. They switch to **Unmute All** or **Play All** when every available player is muted or paused.
 - **Minimize** keeps the toolbar visible while moving the previews to the display edge. macOS can leave a one-point strip at the edge. **Show Videos** brings the same players back without changing playback.
+- **Party Mode** fills the tray’s display with shuffled copies of the live PiP videos. Each column scrolls slowly up or down and loops at the screen edge. Videos keep their original aspect ratios. Press **Esc** to return to the tray previews. On first use, allow **Firefox PiP Tray** under **Privacy & Security → Screen & System Audio Recording**. The app mirrors the PiP video locally and Firefox handles audio.
 - Open **Settings** from the gear or menu bar. Videos per row follow the usable width of the display that holds the tray. Gaps are measured in points at the normal size.
 - Firefox shows its own playback controls on hover. In Firefox 160, the timeline requires a player taller than 200 CSS px and wider than 300 CSS px. The skip buttons require a width above 300 CSS px. Firefox must also be able to seek the source.
 
