@@ -79,7 +79,7 @@ final class TrayController: NSObject, NSApplicationDelegate {
     private let panel = TrayPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                                   backing: .buffered, defer: false)
     private let log = ValidationLog()
-    private lazy var firefox = FirefoxPlayers(log: log)
+    private lazy var tray = SharedPlayers(log: log)
     private let settings = TraySettings()
     private let drag = Grip(movesTray: true)
     private let resize = Grip(movesTray: false)
@@ -90,6 +90,7 @@ final class TrayController: NSObject, NSApplicationDelegate {
     private let partyButton = FirstClickButton(title: "Party Mode", target: nil, action: nil)
     private var partyMode: PartyMode?
     private let settingsButton = FirstClickButton()
+    private var welcomeWindow: NSWindow?
     private var settingsWindow: NSWindow?
     private var statusItem: NSStatusItem!
     private var timer: Timer?
@@ -113,7 +114,7 @@ final class TrayController: NSObject, NSApplicationDelegate {
         setupPanel()
         setupMenu()
         settings.changed = { [weak self] in self?.relayout() }
-        firefox.changed = { [weak self] in self?.playersChanged() }
+        tray.changed = { [weak self] in self?.playersChanged() }
         NotificationCenter.default.addObserver(
             self, selector: #selector(screensChanged), name: NSApplication.didChangeScreenParametersNotification,
             object: nil
@@ -128,10 +129,12 @@ final class TrayController: NSObject, NSApplicationDelegate {
                 MainActor.assumeIsolated { self?.log.write("frontmost=\(running.bundleIdentifier ?? "-")") }
             }
         }
-        if !AXIsProcessTrusted() { requestAccess() }
-        firefox.scan()
+        if !UserDefaults.standard.bool(forKey: "completedWelcome") || !AXIsProcessTrusted() {
+            showWelcome()
+        }
+        tray.scan()
         let timer = Timer(timeInterval: 0.30, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.firefox.scan() }
+            MainActor.assumeIsolated { self?.tray.scan() }
         }
         RunLoop.main.add(timer, forMode: .default)
         self.timer = timer
@@ -149,7 +152,7 @@ final class TrayController: NSObject, NSApplicationDelegate {
     }
 
     private func setupPanel() {
-        panel.title = "Firefox PiP Tray"
+        panel.title = "Fox PiP Tray"
         panel.isFloatingPanel = true
         panel.hidesOnDeactivate = false
         panel.level = .floating
@@ -165,7 +168,7 @@ final class TrayController: NSObject, NSApplicationDelegate {
         material.layer?.cornerRadius = 11
         material.layer?.masksToBounds = true
         panel.contentView = material
-        let label = NSTextField(labelWithString: "Firefox PiP Tray")
+        let label = NSTextField(labelWithString: "Fox PiP Tray")
         label.font = .systemFont(ofSize: 12, weight: .semibold)
         let actions: [(FirstClickButton, Selector, String?)] = [
             (compactButton, #selector(toggleCompact), "Restore"),
@@ -235,24 +238,49 @@ final class TrayController: NSObject, NSApplicationDelegate {
 
     private func setupMenu() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        statusItem.button?.image = NSImage(systemSymbolName: "pip", accessibilityDescription: "Firefox PiP Tray")
+        statusItem.button?.image = NSImage(systemSymbolName: "pip", accessibilityDescription: "Fox PiP Tray")
         let menu = NSMenu()
+        menu.addItem(withTitle: "Setup Guide…", action: #selector(showWelcome), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",").target = self
         menu.addItem(withTitle: "Enable Accessibility…", action: #selector(requestAccess), keyEquivalent: "").target = self
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit Firefox PiP Tray", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.addItem(withTitle: "Quit Fox PiP Tray", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
     }
 
     @objc private func requestAccess() {
-        _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+        if !AXIsProcessTrusted() {
+            _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+        }
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func showWelcome() {
+        if welcomeWindow == nil {
+            let view = WelcomeView(requestAccess: { [weak self] in self?.requestAccess() }) { [weak self] in
+                UserDefaults.standard.set(true, forKey: "completedWelcome")
+                self?.welcomeWindow?.close()
+            }
+            let window = NSWindow(contentViewController: NSHostingController(rootView: view))
+            window.styleMask = [.titled, .closable]
+            window.title = "Fox PiP Tray Setup"
+            window.titleVisibility = .hidden
+            window.titlebarAppearsTransparent = true
+            window.isReleasedWhenClosed = false
+            window.center()
+            welcomeWindow = window
+        }
+        NSApp.activate()
+        welcomeWindow?.makeKeyAndOrderFront(nil)
     }
 
     @objc private func showSettings() {
         if settingsWindow == nil {
             let hosting = NSHostingController(rootView: TraySettingsView(settings: settings))
             let window = NSWindow(contentViewController: hosting)
-            window.title = "Firefox PiP Tray Settings"
+            window.title = "Fox PiP Tray Settings"
             window.styleMask = [.titled, .closable]
             window.isReleasedWhenClosed = false
             window.center()
@@ -293,7 +321,7 @@ final class TrayController: NSObject, NSApplicationDelegate {
     }
 
     @discardableResult private func updateLayout() -> Bool {
-        guard !firefox.players.isEmpty || videosMinimized, let primary = NSScreen.screens.first else {
+        guard !tray.players.isEmpty || videosMinimized, let primary = NSScreen.screens.first else {
             panel.orderOut(nil)
             layout = nil
             targets = []
@@ -304,7 +332,7 @@ final class TrayController: NSObject, NSApplicationDelegate {
         let visible = display.visibleFrame
         let proposed = anchor ?? NSPoint(x: visible.maxX - TrayLayout.margin,
                                          y: visible.minY + TrayLayout.margin)
-        let next = TrayLayout(ratios: firefox.players.map(\.aspect), rules: settings.rules,
+        let next = TrayLayout(ratios: tray.players.map(\.aspect), rules: settings.rules,
                               area: visible, proposedAnchor: proposed,
                               normalHeight: normalHeight, compact: compact, minimumBarWidth: minimumBarWidth)
         layout = next
@@ -357,25 +385,25 @@ final class TrayController: NSObject, NSApplicationDelegate {
         guard !targets.isEmpty else { return false }
         let passStart = ProcessInfo.processInfo.systemUptime
         var matched = true
-        for (player, target) in zip(firefox.players, targets) {
+        for (player, target) in zip(tray.players, targets) {
             let element = player.element
-            if FirefoxAccessibility.minimized(element) == true { continue }
-            guard let current = FirefoxAccessibility.frame(of: element) else {
+            if PiPAccessibility.minimized(element) == true { continue }
+            guard let current = PiPAccessibility.frame(of: element) else {
                 matched = false
                 continue
             }
-            if FirefoxAccessibility.isFullscreen(element) { continue }
+            if PiPAccessibility.isFullscreen(element) { continue }
             let sizeMatches = abs(current.width - target.width) <= 2 && abs(current.height - target.height) <= 2
             let origin = sizeMatches ? target.origin
                 : TrayLayout.stagingOrigin(actual: current, target: target, usable: usableAX)
             let positionMatches = abs(current.minX - origin.x) <= 1 && abs(current.minY - origin.y) <= 1
             if !positionMatches || !sizeMatches { matched = false }
             if !positionMatches {
-                let moved = FirefoxAccessibility.move(element, to: origin)
+                let moved = PiPAccessibility.move(element, to: origin)
                 if moved != .success { log.write("AX move result=\(moved.rawValue) window=\(player.number)") }
             }
             if !sizeMatches {
-                let resized = FirefoxAccessibility.resize(element, to: target.size)
+                let resized = PiPAccessibility.resize(element, to: target.size)
                 if resized != .success { log.write("AX resize result=\(resized.rawValue) window=\(player.number)") }
             }
         }
@@ -386,7 +414,7 @@ final class TrayController: NSObject, NSApplicationDelegate {
 
     private func snapshot() -> String {
         guard log.enabled else { return "" }
-        return "\(firefox.snapshot()) panel=\(panel.frame)"
+        return "\(tray.snapshot()) panel=\(panel.frame)"
     }
 
     private func beginGesture(_ kind: String, point: NSPoint) {
@@ -426,18 +454,19 @@ final class TrayController: NSObject, NSApplicationDelegate {
     }
 
     private func playersChanged() {
-        let current = Set(firefox.players.map(\.number))
+        let current = Set(tray.players.map(\.number))
         hiddenByTray = hiddenByTray.filter { current.contains($0.key) }
         partyButton.isEnabled = !current.isEmpty
         partyMode?.updateSources(partySources)
+        if videosMinimized && current.isEmpty { toggleMinimize() }
         if videosMinimized { minimizePlayers() }
         refreshPlaybackButtons()
         relayout()
     }
 
     private func refreshPlaybackButtons() {
-        let controls = firefox.players.map { FirefoxAccessibility.playbackButtons(in: $0.element) }
-        for (action, button) in [(FirefoxPlaybackAction.mute, muteButton), (.pause, pauseButton)] {
+        let controls = tray.players.map { PiPAccessibility.controls(in: $0.element).buttons }
+        for (action, button) in [(PlaybackAction.mute, muteButton), (.pause, pauseButton)] {
             let available = controls.compactMap { $0[action] }
             button.isEnabled = !available.isEmpty
             let reverse = !available.isEmpty && available.allSatisfy(\.reverse)
@@ -449,12 +478,12 @@ final class TrayController: NSObject, NSApplicationDelegate {
     @objc private func toggleMute() { applyPlayback(.mute, from: muteButton) }
     @objc private func togglePause() { applyPlayback(.pause, from: pauseButton) }
 
-    private func applyPlayback(_ action: FirefoxPlaybackAction, from button: NSButton) {
+    private func applyPlayback(_ action: PlaybackAction, from button: NSButton) {
         let reverse = button.title == action.title(reverse: true)
-        let results = firefox.players.compactMap { player -> String? in
-            let controls = FirefoxAccessibility.playbackButtons(in: player.element)
+        let results = tray.players.compactMap { player -> String? in
+            let controls = PiPAccessibility.controls(in: player.element).buttons
             guard let control = controls[action], control.reverse == reverse else { return nil }
-            let result = FirefoxAccessibility.press(control.element)
+            let result = PiPAccessibility.press(control.element)
             return "\(player.number):\(result.rawValue)"
         }
         log.write("\(button.title) AX results=\(results)")
@@ -465,8 +494,8 @@ final class TrayController: NSObject, NSApplicationDelegate {
         }
     }
 
-    private var partySources: [CGWindowID] {
-        firefox.players.map { CGWindowID($0.number) }
+    private var partySources: [PartySource] {
+        tray.players.map { PartySource(id: CGWindowID($0.number), pid: $0.pid) }
     }
 
     @objc private func togglePartyMode() {
@@ -505,12 +534,12 @@ final class TrayController: NSObject, NSApplicationDelegate {
         switch failure {
         case .permission:
             alert.messageText = "Allow screen recording for Party Mode"
-            alert.informativeText = "Enable Firefox PiP Tray under Screen & System Audio Recording in Privacy & Security, then reopen the tray and click Party Mode."
+            alert.informativeText = "Enable Fox PiP Tray under Screen & System Audio Recording in Privacy & Security, then reopen the tray and click Party Mode."
             alert.addButton(withTitle: "Open System Settings")
             alert.addButton(withTitle: "Cancel")
         case .noVideo:
             alert.messageText = "Party Mode couldn't capture a video"
-            alert.informativeText = "Show the PiP previews, make sure a video is visible in Firefox, and try again."
+            alert.informativeText = "Show the PiP previews, make sure a video is visible in Firefox or Waterfox, and try again."
             alert.addButton(withTitle: "OK")
         }
         NSApp.activate()
@@ -540,24 +569,24 @@ final class TrayController: NSObject, NSApplicationDelegate {
         guard let primary = screens.first, let rightmost = screens.max(by: { $0.frame.maxX < $1.frame.maxX }) else { return }
         let bounds = screens.map { TrayLayout.accessibilityFrame($0.frame, primaryTop: primary.frame.maxY) }
         let edge = TrayLayout.accessibilityFrame(rightmost.visibleFrame, primaryTop: primary.frame.maxY)
-        func park(_ player: FirefoxPlayers.Player, index: Int, from origin: CGPoint) {
+        func park(_ player: BrowserPlayers.Player, index: Int, from origin: CGPoint) {
             // macOS clamps windows whose origin is completely outside a display.
             // Keep the last column on screen and use distinct heights to keep window IDs matchable.
             let point = CGPoint(x: rightmost.frame.maxX - 1,
                                 y: max(edge.minY + 24, edge.maxY - 48 - CGFloat(index) * 5))
-            let result = FirefoxAccessibility.move(player.element, to: point)
+            let result = PiPAccessibility.move(player.element, to: point)
             if result == .success { hiddenByTray[player.number] = HiddenPreview(element: player.element, originalOrigin: origin) }
             log.write("park preview window=\(player.number) result=\(result.rawValue) target=\(point)")
         }
-        for (index, player) in firefox.players.enumerated() {
+        for (index, player) in tray.players.enumerated() {
             let element = player.element
-            if FirefoxAccessibility.minimized(element) == true { continue }
+            if PiPAccessibility.minimized(element) == true { continue }
             if let original = hiddenByTray[player.number]?.originalOrigin {
                 park(player, index: index, from: original)
-            } else if FirefoxAccessibility.isSettable(element, kAXMinimizedAttribute),
-                      FirefoxAccessibility.setMinimized(element, true) == .success {
+            } else if PiPAccessibility.isSettable(element, kAXMinimizedAttribute),
+                      PiPAccessibility.setMinimized(element, true) == .success {
                 hiddenByTray[player.number] = HiddenPreview(element: element, originalOrigin: nil)
-            } else if let frame = FirefoxAccessibility.frame(of: element) {
+            } else if let frame = PiPAccessibility.frame(of: element) {
                 park(player, index: index, from: frame.origin)
             }
         }
@@ -565,33 +594,33 @@ final class TrayController: NSObject, NSApplicationDelegate {
         let revision = visibilityRevision
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak self] in
             guard let self, self.visibilityRevision == revision, self.videosMinimized else { return }
-            let visible = self.firefox.players.filter { player in
-                if FirefoxAccessibility.minimized(player.element) == true { return false }
-                guard let frame = FirefoxAccessibility.frame(of: player.element)
-                        ?? FirefoxAccessibility.serverFrame(number: player.number) else {
-                    return !FirefoxAccessibility.appearsClosed(player.element)
+            let visible = self.tray.players.filter { player in
+                if PiPAccessibility.minimized(player.element) == true { return false }
+                guard let frame = PiPAccessibility.frame(of: player.element)
+                        ?? PiPAccessibility.serverFrame(number: player.number) else {
+                    return !PiPAccessibility.appearsClosed(player.element)
                 }
                 return bounds.contains { display in
                     let overlap = display.intersection(frame)
                     return !overlap.isNull && overlap.width > 1 && overlap.height > 1
                 }
             }
-            self.log.write("minimize settled visible=\(visible.map(\.number)) \(self.firefox.snapshot())")
+            self.log.write("minimize settled visible=\(visible.map(\.number)) \(self.tray.snapshot())")
             if !visible.isEmpty {
                 self.toggleMinimize()
-                self.minimizeButton.toolTip = "Firefox could not minimize every Picture-in-Picture window"
+                self.minimizeButton.toolTip = "Could not minimize every Picture-in-Picture window"
             }
         }
     }
 
     private func restoreMinimizedPlayers() {
         for (number, preview) in hiddenByTray {
-            let element = firefox.players.first { $0.number == number }?.element ?? preview.element
+            let element = tray.players.first { $0.number == number }?.element ?? preview.element
             let result: AXError
             if let origin = preview.originalOrigin {
-                result = FirefoxAccessibility.move(element, to: origin)
+                result = PiPAccessibility.move(element, to: origin)
             } else {
-                result = FirefoxAccessibility.setMinimized(element, false)
+                result = PiPAccessibility.setMinimized(element, false)
             }
             log.write("show videos AX window=\(number) result=\(result.rawValue)")
         }

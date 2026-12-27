@@ -1,6 +1,11 @@
 import AppKit
 import ScreenCaptureKit
 
+struct PartySource: Equatable {
+    let id: CGWindowID
+    let pid: pid_t
+}
+
 private final class PartyWindow: NSWindow {
     var onExit: (() -> Void)?
 
@@ -30,7 +35,8 @@ final class PartyMode {
     private let displayID: NSNumber?
     private let previousApp = NSWorkspace.shared.frontmostApplication
     private let onFinish: (Failure?) -> Void
-    private var requestedIDs: [CGWindowID] = []
+    private var sources: [PartySource] = []
+    private var requestedIDs: [CGWindowID] { sources.map(\.id) }
     private var failedIDs: Set<CGWindowID> = []
     private var captures: [CGWindowID: PartyCapture] = [:]
     private var readyIDs: Set<CGWindowID> = []
@@ -75,12 +81,16 @@ final class PartyMode {
         CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess()
     }
 
-    func updateSources(_ ids: [CGWindowID]) {
-        guard !finished, ids != requestedIDs else { return }
-        requestedIDs = ids
+    func updateSources(_ next: [PartySource]) {
+        guard !finished, next != sources else { return }
+        for old in sources where !next.contains(old) {
+            removeCapture(old.id)
+            failedIDs.remove(old.id)
+        }
+        sources = next
+        let ids = requestedIDs
         refresh?.cancel()
         failedIDs.formIntersection(ids)
-        for id in Array(captures.keys) where !ids.contains(id) { removeCapture(id) }
         guard !ids.isEmpty else { finish(); return }
         syncCanvas()
 
@@ -105,8 +115,10 @@ final class PartyMode {
         }
         guard !Task.isCancelled else { return }
 
-        let candidates = windows.filter {
-            ids.contains($0.windowID) && $0.owningApplication?.bundleIdentifier == FirefoxAccessibility.bundleID
+        let candidates = windows.filter { window in
+            guard ids.contains(window.windowID), let owner = window.owningApplication,
+                  Browser(rawValue: owner.bundleIdentifier) != nil else { return false }
+            return sources.contains(PartySource(id: window.windowID, pid: owner.processID))
         }
         for window in candidates {
             let capture = PartyCapture()

@@ -1,7 +1,7 @@
 import AppKit
 import ApplicationServices
 
-struct FirefoxWindow {
+struct PiPWindow {
     let element: AXUIElement
     let frame: CGRect
     let numbers: [Int]
@@ -9,29 +9,12 @@ struct FirefoxWindow {
     var number: Int? { numbers.count == 1 ? numbers.first : nil }
 }
 
-enum FirefoxPlaybackAction: CaseIterable {
-    case mute
-    case pause
-
-    var labels: (forward: String, reverse: String) {
-        switch self {
-        case .mute: return ("Mute", "Unmute")
-        case .pause: return ("Pause", "Play")
-        }
-    }
-
-    func title(reverse: Bool) -> String {
-        (reverse ? labels.reverse : labels.forward) + " All"
-    }
-}
-
-struct FirefoxPlaybackButton {
+struct PlaybackButton {
     let element: AXUIElement
     let reverse: Bool
 }
 
-enum FirefoxAccessibility {
-    static let bundleID = "org.mozilla.firefox"
+enum PiPAccessibility {
     static let position = kAXPositionAttribute as String
     static let size = kAXSizeAttribute as String
 
@@ -69,7 +52,7 @@ enum FirefoxAccessibility {
         return CGRect(origin: origin, size: size)
     }
 
-    static func windows(for app: AXUIElement) -> [FirefoxWindow]? {
+    static func windows(for app: AXUIElement) -> [PiPWindow]? {
         guard let windows = attribute(app, kAXWindowsAttribute) as? [AXUIElement] else { return nil }
         var pid: pid_t = 0
         guard AXUIElementGetPid(app, &pid) == .success else { return nil }
@@ -90,12 +73,12 @@ enum FirefoxAccessibility {
             let title = attribute(window, kAXTitleAttribute) as? String
             // Firefox exposes PiP as a standard AXWindow. Confirm its always-on-top
             // level as well as the chrome title before sending any writes.
-            let playerTitle = role == kAXWindowRole && title == "Picture-in-Picture"
+            let playerTitle = role == kAXWindowRole && PiPIdentity.matches(title: title)
             let candidates = playerTitle ? floatingFrames.filter {
                     abs($0.1.minX - frame.minX) <= 2 && abs($0.1.minY - frame.minY) <= 2
                     && abs($0.1.width - frame.width) <= 2 && abs($0.1.height - frame.height) <= 2
                 } : []
-            return FirefoxWindow(element: window, frame: frame,
+            return PiPWindow(element: window, frame: frame,
                                  numbers: candidates.map(\.0), playerTitle: playerTitle)
         }
     }
@@ -123,23 +106,26 @@ enum FirefoxAccessibility {
         AXUIElementPerformAction(element, kAXPressAction as CFString)
     }
 
-    static func playbackButtons(in window: AXUIElement) -> [FirefoxPlaybackAction: FirefoxPlaybackButton] {
-        var buttons: [FirefoxPlaybackAction: FirefoxPlaybackButton] = [:]
+    static func controls(in window: AXUIElement) -> (isPlayer: Bool, buttons: [PlaybackAction: PlaybackButton]) {
+        var hasReturnButton = false
+        var hasPlayButton = false
+        var buttons: [PlaybackAction: PlaybackButton] = [:]
         var queue: [(AXUIElement, Int)] = [(window, 0)]
         var index = 0
-        while index < queue.count && index < 64 && buttons.count < FirefoxPlaybackAction.allCases.count {
+        while index < queue.count && index < 64 {
             let (element, depth) = queue[index]
             index += 1
             let role = attribute(element, kAXRoleAttribute) as? String
             if role == kAXButtonRole {
-                for name in [kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute] {
-                    guard let label = attribute(element, name) as? String else { continue }
-                    for action in FirefoxPlaybackAction.allCases where buttons[action] == nil {
-                        let labels = action.labels
-                        if label == labels.forward || label == labels.reverse {
-                            buttons[action] = FirefoxPlaybackButton(element: element, reverse: label == labels.reverse)
-                        }
-                    }
+                let id = attribute(element, "AXDOMIdentifier") as? String
+                if id == "unpip" { hasReturnButton = true }
+                if id == "playpause" { hasPlayButton = true }
+                guard let action = PlaybackAction.allCases.first(where: { $0.identifier == id }) else { continue }
+                for name in [kAXDescriptionAttribute, kAXTitleAttribute, kAXHelpAttribute] {
+                    guard let label = attribute(element, name) as? String,
+                          let reverse = action.reverse(for: label) else { continue }
+                    buttons[action] = PlaybackButton(element: element, reverse: reverse)
+                    break
                 }
             } else if depth < 5 && role != kAXScrollAreaRole && role != "AXWebArea",
                       let children = attribute(element, kAXChildrenAttribute) as? [AXUIElement] {
@@ -147,7 +133,7 @@ enum FirefoxAccessibility {
                 queue.append(contentsOf: children.prefix(32).map { ($0, depth + 1) })
             }
         }
-        return buttons
+        return (hasReturnButton && hasPlayButton, buttons)
     }
 
     static func serverContains(number: Int, pid: pid_t) -> Bool? {
@@ -179,7 +165,7 @@ enum FirefoxAccessibility {
         return AXUIElementSetAttributeValue(element, self.size as CFString, value)
     }
 
-    static func description(of window: FirefoxWindow) -> String {
+    static func description(of window: PiPWindow) -> String {
         let element = window.element
         let title = attribute(element, kAXTitleAttribute) as? String ?? "-"
         let role = attribute(element, kAXRoleAttribute) as? String ?? "-"

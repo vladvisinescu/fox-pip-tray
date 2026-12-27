@@ -8,7 +8,7 @@ final class PartyCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         var stopped = false
     }
 
-    private static let queue = DispatchQueue(label: "FirefoxPiPTray.party.capture", qos: .userInitiated)
+    private static let queue = DispatchQueue(label: "FoxPiPTray.party.capture", qos: .userInitiated)
     private static let imageContext = CIContext(options: [.cacheIntermediates: false])
 
     private let output = OSAllocatedUnfairLock(initialState: Output())

@@ -1,8 +1,9 @@
 import AppKit
 import ApplicationServices
 
-final class FirefoxPlayers {
+final class BrowserPlayers {
     struct Player {
+        let pid: pid_t
         var element: AXUIElement
         let number: Int
         let aspect: CGFloat
@@ -14,38 +15,29 @@ final class FirefoxPlayers {
 
     private let log: ValidationLog
     private var app: AXUIElement?
-    private var pid: pid_t?
+    let pid: pid_t
+    private var requestedTree = false
     private var observer: AXObserver?
     private var creationOrder: [AXUIElement] = []
     private var destroyed: [AXUIElement] = []
     private var lastOrder = ""
-    private var trusted = false
 
-    init(log: ValidationLog) { self.log = log }
+    init(pid: pid_t, log: ValidationLog) {
+        self.pid = pid
+        self.log = log
+        connect(pid)
+    }
 
     deinit { disconnectObserver() }
 
     func scan() {
-        let hasAccess = AXIsProcessTrusted()
-        if hasAccess != trusted {
-            trusted = hasAccess
-            log.write("accessibility=\(hasAccess)")
+        guard let app, let windows = PiPAccessibility.windows(for: app) else { return }
+        // Gecko may initially expose only the native window frame. Request the
+        // accessibility tree once, and only after finding a plausible PiP window.
+        if !requestedTree, windows.contains(where: { !$0.numbers.isEmpty }) {
+            requestedTree = true
+            _ = AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
         }
-        let running = hasAccess
-            ? NSRunningApplication.runningApplications(withBundleIdentifier: FirefoxAccessibility.bundleID).first
-            : nil
-        if pid != running?.processIdentifier {
-            let hadPlayers = !players.isEmpty
-            disconnectObserver()
-            players = []
-            creationOrder = []
-            destroyed = []
-            app = nil
-            pid = running?.processIdentifier
-            if let pid { connect(pid) }
-            if hadPlayers { changed?() }
-        }
-        guard let app, let pid, let windows = FirefoxAccessibility.windows(for: app) else { return }
         let previous = players.map(\.number)
         let now = ProcessInfo.processInfo.systemUptime
         for index in players.indices.reversed() {
@@ -53,7 +45,7 @@ final class FirefoxPlayers {
             if destroyed.contains(where: { CFEqual($0, player.element) }) {
                 players.remove(at: index)
             } else if let window = windows.first(where: { CFEqual($0.element, player.element) })
-                        ?? windows.first(where: { $0.number == player.number }) {
+                        ?? windows.first(where: { $0.number == player.number && PiPAccessibility.controls(in: $0.element).isPlayer }) {
                 if !CFEqual(window.element, player.element) {
                     unwatch(player.element)
                     watch(window.element)
@@ -64,9 +56,9 @@ final class FirefoxPlayers {
                 // Both accessibility and the window server can temporarily omit windows
                 // during display/Space changes. Keep the same slot while the window lives.
                 if now - since > 0.85,
-                   FirefoxAccessibility.appearsClosed(player.element)
-                   || (FirefoxAccessibility.minimized(player.element) != true
-                       && FirefoxAccessibility.serverContains(number: player.number, pid: pid) == false) {
+                   PiPAccessibility.appearsClosed(player.element)
+                   || (PiPAccessibility.minimized(player.element) != true
+                       && PiPAccessibility.serverContains(number: player.number, pid: pid) == false) {
                     unwatch(player.element)
                     players.remove(at: index)
                 }
@@ -81,7 +73,7 @@ final class FirefoxPlayers {
             !removed.contains(where: { CFEqual($0, window.element) })
                 && !players.contains { CFEqual($0.element, window.element) }
         }
-        let unambiguous = untracked.compactMap { window -> (FirefoxWindow, Int)? in
+        let unambiguous = untracked.compactMap { window -> (PiPWindow, Int)? in
             let available = window.numbers.filter { !knownNumbers.contains($0) }
             guard available.count == 1, let number = available.first else { return nil }
             return (window, number)
@@ -95,11 +87,12 @@ final class FirefoxPlayers {
             return lhs.1 < rhs.1
         }
         for (window, number) in additions {
+            guard PiPAccessibility.controls(in: window.element).isPlayer else { continue }
             let aspect = window.frame.width / window.frame.height
             guard aspect.isFinite, aspect > 0 else { continue }
-            players.append(Player(element: window.element, number: number, aspect: aspect))
+            players.append(Player(pid: pid, element: window.element, number: number, aspect: aspect))
             watch(window.element)
-            if log.enabled { log.write("added #\(number) \(FirefoxAccessibility.description(of: window))") }
+            if log.enabled { log.write("added #\(number) \(PiPAccessibility.description(of: window))") }
         }
         creationOrder.removeAll { element in
             windows.contains { CFEqual($0.element, element) }
@@ -118,14 +111,14 @@ final class FirefoxPlayers {
 
     func snapshot() -> String {
         let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "-"
-        let focused = app.flatMap { FirefoxAccessibility.elementAttribute($0, kAXFocusedWindowAttribute) }
-        let windows = app.flatMap(FirefoxAccessibility.windows(for:)) ?? []
+        let focused = app.flatMap { PiPAccessibility.elementAttribute($0, kAXFocusedWindowAttribute) }
+        let windows = app.flatMap(PiPAccessibility.windows(for:)) ?? []
         let focusKind = focused.map { focused in
             players.contains { CFEqual($0.element, focused) } ? "player" : "browser"
         } ?? "none"
         let browserFrames = windows.filter { !$0.playerTitle }.map(\.frame)
-        let frames = players.map { ($0.number, FirefoxAccessibility.frame(of: $0.element)) }
-        return "frontmost=\(front) firefoxFocus=\(focusKind) browser=\(browserFrames) players=\(frames)"
+        let frames = players.map { ($0.number, PiPAccessibility.frame(of: $0.element)) }
+        return "frontmost=\(front) pid=\(pid) focus=\(focusKind) browser=\(browserFrames) players=\(frames)"
     }
 
     private func connect(_ pid: pid_t) {
@@ -134,7 +127,7 @@ final class FirefoxPlayers {
         _ = AXUIElementSetMessagingTimeout(app, 0.20)
         let callback: AXObserverCallback = { _, element, notification, context in
             guard let context else { return }
-            let tracker = Unmanaged<FirefoxPlayers>.fromOpaque(context).takeUnretainedValue()
+            let tracker = Unmanaged<BrowserPlayers>.fromOpaque(context).takeUnretainedValue()
             let name = notification as String
             if name == kAXUIElementDestroyedNotification {
                 tracker.destroyed.append(element)
