@@ -21,6 +21,8 @@ final class BrowserPlayers {
     private var creationOrder: [AXUIElement] = []
     private var destroyed: [AXUIElement] = []
     private var lastOrder = ""
+    private var scanQueued = false
+    private var burstPending = false
 
     init(pid: pid_t, log: ValidationLog) {
         self.pid = pid
@@ -32,12 +34,6 @@ final class BrowserPlayers {
 
     func scan() {
         guard let app, let windows = PiPAccessibility.windows(for: app) else { return }
-        // Gecko may initially expose only the native window frame. Request the
-        // accessibility tree once, and only after finding a plausible PiP window.
-        if !requestedTree, windows.contains(where: { !$0.numbers.isEmpty }) {
-            requestedTree = true
-            _ = AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
-        }
         let previous = players.map(\.number)
         let now = ProcessInfo.processInfo.systemUptime
         for index in players.indices.reversed() {
@@ -45,7 +41,7 @@ final class BrowserPlayers {
             if destroyed.contains(where: { CFEqual($0, player.element) }) {
                 players.remove(at: index)
             } else if let window = windows.first(where: { CFEqual($0.element, player.element) })
-                        ?? windows.first(where: { $0.number == player.number && PiPAccessibility.controls(in: $0.element).isPlayer }) {
+                        ?? windows.first(where: { $0.number == player.number }) {
                 if !CFEqual(window.element, player.element) {
                     unwatch(player.element)
                     watch(window.element)
@@ -74,6 +70,7 @@ final class BrowserPlayers {
                 && !players.contains { CFEqual($0.element, window.element) }
         }
         let unambiguous = untracked.compactMap { window -> (PiPWindow, Int)? in
+            guard window.playerTitle else { return nil }
             let available = window.numbers.filter { !knownNumbers.contains($0) }
             guard available.count == 1, let number = available.first else { return nil }
             return (window, number)
@@ -87,7 +84,8 @@ final class BrowserPlayers {
             return lhs.1 < rhs.1
         }
         for (window, number) in additions {
-            guard PiPAccessibility.controls(in: window.element).isPlayer else { continue }
+            // A unique floating window with the exact native PiP title is
+            // enough to lay it out. Gecko exposes the controls later.
             let aspect = window.frame.width / window.frame.height
             guard aspect.isFinite, aspect > 0 else { continue }
             players.append(Player(pid: pid, element: window.element, number: number, aspect: aspect))
@@ -107,6 +105,13 @@ final class BrowserPlayers {
             }
             changed?()
         }
+        if !requestedTree, !players.isEmpty {
+            requestedTree = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.players.isEmpty else { self?.requestedTree = false; return }
+                _ = AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+            }
+        }
     }
 
     func snapshot() -> String {
@@ -119,6 +124,27 @@ final class BrowserPlayers {
         let browserFrames = windows.filter { !$0.playerTitle }.map(\.frame)
         let frames = players.map { ($0.number, PiPAccessibility.frame(of: $0.element)) }
         return "frontmost=\(front) pid=\(pid) focus=\(focusKind) browser=\(browserFrames) players=\(frames)"
+    }
+
+    // macOS may notify us before Gecko sets the PiP title or window level.
+    // Coalesce duplicate notifications and retry briefly, keeping idle polling slow.
+    private func queueScan(created: Bool) {
+        if !scanQueued {
+            scanQueued = true
+            DispatchQueue.main.async { [weak self] in
+                self?.scanQueued = false
+                self?.scan()
+            }
+        }
+        guard created, !burstPending else { return }
+        burstPending = true
+        log.write("window created pid=\(pid)")
+        for delay in [0.04, 0.11, 0.21] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                if delay == 0.21 { self?.burstPending = false }
+                self?.scan()
+            }
+        }
     }
 
     private func connect(_ pid: pid_t) {
@@ -135,7 +161,7 @@ final class BrowserPlayers {
                 tracker.creationOrder.append(element)
                 if tracker.creationOrder.count > 32 { tracker.creationOrder.removeFirst() }
             }
-            DispatchQueue.main.async { [weak tracker] in tracker?.scan() }
+            tracker.queueScan(created: name != kAXUIElementDestroyedNotification)
         }
         var result: AXObserver?
         guard AXObserverCreate(pid, callback, &result) == .success, let result else { return }

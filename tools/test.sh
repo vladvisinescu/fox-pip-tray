@@ -11,3 +11,6 @@ for suite in Layout Browser; do
         "Validation/${suite}Checks.swift" -o ".build/${suite}Checks"
     ".build/${suite}Checks"
 done
+swiftc -module-cache-path .build/ModuleCache Sources/PiPTray/BrowserPlayers.swift \
+    Validation/SnapChecks.swift -o .build/SnapChecks
+.build/SnapChecks

@@ -89,6 +89,8 @@ final class TrayController: NSObject, NSApplicationDelegate {
     private let minimizeButton = FirstClickButton(title: "Minimize", target: nil, action: nil)
     private let partyButton = FirstClickButton(title: "Party Mode", target: nil, action: nil)
     private var partyMode: PartyMode?
+    private var verified: [Int: AXUIElement] = [:]
+    private var refreshGeneration = 0
     private let settingsButton = FirstClickButton()
     private var welcomeWindow: NSWindow?
     private var settingsWindow: NSWindow?
@@ -366,7 +368,7 @@ final class TrayController: NSObject, NSApplicationDelegate {
         writeFrames()
         // Firefox and AppKit can acknowledge a write while old geometry is still visible.
         // Re-read and repair the current intent after the final input, with bounded retries.
-        for delay in [0.12, 0.30, 0.60, 1.00, 1.45] {
+        for delay in [0.04, 0.12, 0.30, 0.60, 1.00, 1.45] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                 guard let self, self.settleRevision == revision, self.gesture == nil else { return }
                 let match = self.writeFrames()
@@ -456,16 +458,37 @@ final class TrayController: NSObject, NSApplicationDelegate {
     private func playersChanged() {
         let current = Set(tray.players.map(\.number))
         hiddenByTray = hiddenByTray.filter { current.contains($0.key) }
-        partyButton.isEnabled = !current.isEmpty
+        verified = verified.filter { id, element in
+            tray.players.contains { $0.number == id && CFEqual($0.element, element) }
+        }
+        partyButton.isEnabled = !partySources.isEmpty
         partyMode?.updateSources(partySources)
         if videosMinimized && current.isEmpty { toggleMinimize() }
         if videosMinimized { minimizePlayers() }
-        refreshPlaybackButtons()
         relayout()
+        if log.enabled { log.write("first layout written players=\(current.count)") }
+        // Let the first geometry write reach the screen before walking any
+        // browser control trees, which may still be under construction.
+        refreshGeneration += 1
+        let generation = refreshGeneration
+        muteButton.isEnabled = false
+        pauseButton.isEnabled = false
+        guard !current.isEmpty else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            guard let self, self.refreshGeneration == generation else { return }
+            self.refreshPlaybackButtons()
+        }
     }
 
     private func refreshPlaybackButtons() {
-        let controls = tray.players.map { PiPAccessibility.controls(in: $0.element).buttons }
+        let controls = tray.players.compactMap { player -> [PlaybackAction: PlaybackButton]? in
+            let result = PiPAccessibility.controls(in: player.element)
+            guard result.isPlayer else { return nil }
+            verified[player.number] = player.element
+            return result.buttons
+        }
+        partyButton.isEnabled = !partySources.isEmpty
+        partyMode?.updateSources(partySources)
         for (action, button) in [(PlaybackAction.mute, muteButton), (.pause, pauseButton)] {
             let available = controls.compactMap { $0[action] }
             button.isEnabled = !available.isEmpty
@@ -481,8 +504,8 @@ final class TrayController: NSObject, NSApplicationDelegate {
     private func applyPlayback(_ action: PlaybackAction, from button: NSButton) {
         let reverse = button.title == action.title(reverse: true)
         let results = tray.players.compactMap { player -> String? in
-            let controls = PiPAccessibility.controls(in: player.element).buttons
-            guard let control = controls[action], control.reverse == reverse else { return nil }
+            let controls = PiPAccessibility.controls(in: player.element)
+            guard controls.isPlayer, let control = controls.buttons[action], control.reverse == reverse else { return nil }
             let result = PiPAccessibility.press(control.element)
             return "\(player.number):\(result.rawValue)"
         }
@@ -495,7 +518,10 @@ final class TrayController: NSObject, NSApplicationDelegate {
     }
 
     private var partySources: [PartySource] {
-        tray.players.map { PartySource(id: CGWindowID($0.number), pid: $0.pid) }
+        tray.players.compactMap { player in
+            guard let element = verified[player.number], CFEqual(element, player.element) else { return nil }
+            return PartySource(id: CGWindowID(player.number), pid: player.pid)
+        }
     }
 
     @objc private func togglePartyMode() {
